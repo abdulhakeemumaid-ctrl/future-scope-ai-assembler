@@ -1,3 +1,4 @@
+
 import os, uuid, subprocess, tempfile, shutil
 from pathlib import Path
 from urllib.parse import urlparse
@@ -14,17 +15,21 @@ OUT.mkdir(parents=True, exist_ok=True)
 TOKEN = os.getenv("ASSEMBLER_TOKEN", "")
 MAX_BYTES = int(os.getenv("MAX_DOWNLOAD_BYTES", str(300 * 1024 * 1024)))
 
+
 class AssembleRequest(BaseModel):
     urls: list[str] = Field(min_length=1, max_length=40)
+    audio_url: str
+
 
 def authorize(token):
     if TOKEN and token != TOKEN:
         raise HTTPException(status_code=401, detail="Invalid assembler token")
 
-def download_clip(url, target):
+
+def download_file(url, target):
     parsed = urlparse(url)
     if parsed.scheme != "https" or not parsed.hostname:
-        raise HTTPException(status_code=400, detail="Only HTTPS clip URLs are allowed")
+        raise HTTPException(status_code=400, detail="Only HTTPS URLs are allowed")
 
     total = 0
     try:
@@ -39,16 +44,27 @@ def download_clip(url, target):
                         continue
                     total += len(chunk)
                     if total > MAX_BYTES:
-                        raise HTTPException(status_code=413, detail="Clip exceeds download limit")
+                        raise HTTPException(
+                            status_code=413,
+                            detail="Download exceeds size limit"
+                        )
                     f.write(chunk)
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Clip download failed: {str(e)[:180]}")
+        raise HTTPException(
+            status_code=400,
+            detail=f"Download failed: {str(e)[:180]}"
+        )
+
 
 @app.get("/")
 def health():
-    return {"status": "ok", "service": "Future Scope AI Footage Assembler"}
+    return {
+        "status": "ok",
+        "service": "Future Scope AI Footage Assembler"
+    }
+
 
 @app.post("/assemble")
 def assemble(body: AssembleRequest, x_assembler_token: str = Header(default="")):
@@ -61,15 +77,18 @@ def assemble(body: AssembleRequest, x_assembler_token: str = Header(default=""))
     try:
         files = []
 
+        # Download and normalize each footage clip
         for i, url in enumerate(body.urls):
             clip = work / f"clip-{i:03d}.mp4"
-            download_clip(url, clip)
+            download_file(url, clip)
 
             normalized = work / f"normalized-{i:03d}.mp4"
 
             cmd = [
                 "ffmpeg", "-y", "-i", str(clip),
-                "-vf", "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,fps=25",
+                "-vf",
+                "scale=1920:1080:force_original_aspect_ratio=decrease,"
+                "pad=1920:1080:(ow-iw)/2:(oh-ih)/2,fps=25",
                 "-c:v", "libx264", "-preset", "veryfast",
                 "-crf", "23", "-pix_fmt", "yuv420p",
                 "-an", "-movflags", "+faststart", str(normalized)
@@ -87,34 +106,66 @@ def assemble(body: AssembleRequest, x_assembler_token: str = Header(default=""))
 
             files.append(normalized)
 
+        # Join the footage clips
         listfile = work / "concat.txt"
         listfile.write_text(
             "".join("file '" + p.as_posix() + "'\n" for p in files),
             encoding="utf-8"
         )
 
+        silent_video = work / "silent-video.mp4"
+
         result = subprocess.run(
             [
                 "ffmpeg", "-y", "-f", "concat", "-safe", "0",
                 "-i", str(listfile), "-c", "copy",
-                "-movflags", "+faststart", str(output)
+                "-movflags", "+faststart", str(silent_video)
             ],
             capture_output=True, text=True, timeout=600
         )
 
         if result.returncode:
             raise HTTPException(
-                status_code=400, detail=f"Concat failed: {result.stderr[-400:]}"
+                status_code=400,
+                detail=f"Concat failed: {result.stderr[-400:]}"
+            )
+
+        # Download narration audio
+        audio = work / "narration.mp3"
+        download_file(body.audio_url, audio)
+
+        # Loop the footage until narration ends, then combine
+        result = subprocess.run(
+            [
+                "ffmpeg", "-y",
+                "-stream_loop", "-1", "-i", str(silent_video),
+                "-i", str(audio),
+                "-map", "0:v:0", "-map", "1:a:0",
+                "-c:v", "libx264", "-preset", "veryfast",
+                "-crf", "23", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "192k",
+                "-shortest", "-movflags", "+faststart",
+                str(output)
+            ],
+            capture_output=True, text=True, timeout=1200
+        )
+
+        if result.returncode:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Audio/video merge failed: {result.stderr[-500:]}"
             )
 
         return {
             "job_id": job,
             "video_url": f"/video/{job}",
-            "clip_count": len(files)
+            "clip_count": len(files),
+            "audio_added": True
         }
 
     finally:
         shutil.rmtree(work, ignore_errors=True)
+
 
 @app.get("/video/{job_id}")
 def get_video(job_id: str):
@@ -125,4 +176,4 @@ def get_video(job_id: str):
 
     return FileResponse(
         path, media_type="video/mp4", filename=f"{job_id}.mp4"
-      )
+    )
