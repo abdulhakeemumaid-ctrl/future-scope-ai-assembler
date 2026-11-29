@@ -16,7 +16,7 @@ MAX_BYTES = int(os.getenv("MAX_DOWNLOAD_BYTES", str(300 * 1024 * 1024)))
 
 class AssembleRequest(BaseModel):
     urls: list[str] = Field(min_length=1, max_length=40)
-
+audio_url: str
 def authorize(token):
     if TOKEN and token != TOKEN:
         raise HTTPException(status_code=401, detail="Invalid assembler token")
