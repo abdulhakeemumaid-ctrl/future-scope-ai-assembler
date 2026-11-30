@@ -1,4 +1,5 @@
-import os, uuid, subprocess, tempfile, shutil, threading
+
+import os, uuid, subprocess, tempfile, shutil, threading, sqlite3, json
 from pathlib import Path
 from urllib.parse import urlparse
 import requests
@@ -8,19 +9,68 @@ from pydantic import BaseModel, Field
 
 app = FastAPI(title="Future Scope AI Footage Assembler")
 
-OUT = Path(os.getenv("OUTPUT_DIR", "/tmp/assembled"))
+DATA = Path(os.getenv("DATA_DIR", "/data"))
+DATA.mkdir(parents=True, exist_ok=True)
+
+OUT = DATA / "assembled"
 OUT.mkdir(parents=True, exist_ok=True)
+
+DB = DATA / "jobs.sqlite3"
 
 TOKEN = os.getenv("ASSEMBLER_TOKEN", "")
 MAX_BYTES = int(os.getenv("MAX_DOWNLOAD_BYTES", str(300 * 1024 * 1024)))
 
-jobs = {}
 lock = threading.Lock()
 
 
-class AssembleRequest(BaseModel):
-    urls: list[str] = Field(min_length=1, max_length=40)
-    audio_url: str
+def db():
+    con = sqlite3.connect(DB, timeout=30)
+    con.row_factory = sqlite3.Row
+    return con
+
+
+def init_db():
+    with db() as con:
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS jobs (
+                job_id TEXT PRIMARY KEY,
+                status TEXT,
+                stage TEXT,
+                video_url TEXT,
+                clip_count INTEGER DEFAULT 0,
+                error TEXT,
+                urls TEXT,
+                audio_url TEXT
+            )
+        """)
+
+
+def update_job(job_id, **fields):
+    allowed = {
+        "status", "stage", "video_url", "clip_count", "error"
+    }
+    fields = {k: v for k, v in fields.items() if k in allowed}
+
+    if not fields:
+        return
+
+    sql = ", ".join(f"{k}=?" for k in fields)
+    values = list(fields.values())
+
+    with db() as con:
+        con.execute(
+            f"UPDATE jobs SET {sql} WHERE job_id=?",
+            values + [job_id]
+        )
+
+
+def get_job(job_id):
+    with db() as con:
+        row = con.execute(
+            "SELECT * FROM jobs WHERE job_id=?", (job_id,)
+        ).fetchone()
+
+    return dict(row) if row else None
 
 
 def authorize(token):
@@ -32,7 +82,9 @@ def download_clip(url, target):
     parsed = urlparse(url)
 
     if parsed.scheme != "https" or not parsed.hostname:
-        raise HTTPException(status_code=400, detail="Only HTTPS clip URLs are allowed")
+        raise HTTPException(
+            status_code=400, detail="Only HTTPS URLs are allowed"
+        )
 
     total = 0
 
@@ -55,19 +107,15 @@ def download_clip(url, target):
                     if total > MAX_BYTES:
                         raise HTTPException(
                             status_code=413,
-                            detail="Clip exceeds download limit"
+                            detail="Download exceeds download limit"
                         )
 
                     f.write(chunk)
 
     except HTTPException:
         raise
-
     except Exception as e:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Clip download failed: {str(e)[:180]}"
-        )
+        raise RuntimeError(f"Download failed: {str(e)[:180]}")
 
 
 def process_job(job_id, urls, audio_url):
@@ -75,15 +123,18 @@ def process_job(job_id, urls, audio_url):
     output = OUT / f"{job_id}.mp4"
 
     try:
-        with lock:
-            jobs[job_id]["status"] = "processing"
-            jobs[job_id]["stage"] = "Downloading and normalizing clips"
+        update_job(
+            job_id, status="processing",
+            stage="Downloading and normalizing clips",
+            error=None
+        )
 
         files = []
 
         for i, url in enumerate(urls):
-            with lock:
-                jobs[job_id]["stage"] = f"Processing clip {i + 1}/{len(urls)}"
+            update_job(
+                job_id, stage=f"Processing clip {i + 1}/{len(urls)}"
+            )
 
             clip = work / f"clip-{i:03d}.mp4"
             download_clip(url, clip)
@@ -112,11 +163,9 @@ def process_job(job_id, urls, audio_url):
 
             files.append(normalized)
 
-        with lock:
-            jobs[job_id]["stage"] = "Joining clips"
+        update_job(job_id, stage="Joining clips")
 
         listfile = work / "concat.txt"
-
         listfile.write_text(
             "".join("file '" + p.as_posix() + "'\n" for p in files),
             encoding="utf-8"
@@ -136,14 +185,12 @@ def process_job(job_id, urls, audio_url):
         if result.returncode:
             raise RuntimeError(f"Concat failed: {result.stderr[-400:]}")
 
-        with lock:
-            jobs[job_id]["stage"] = "Downloading narration"
+        update_job(job_id, stage="Downloading narration")
 
         audio = work / "narration.mp3"
         download_clip(audio_url, audio)
 
-        with lock:
-            jobs[job_id]["stage"] = "Merging narration and video"
+        update_job(job_id, stage="Merging narration and video")
 
         result = subprocess.run(
             [
@@ -163,20 +210,59 @@ def process_job(job_id, urls, audio_url):
         if result.returncode:
             raise RuntimeError(f"Audio merge failed: {result.stderr[-500:]}")
 
-        with lock:
-            jobs[job_id]["status"] = "completed"
-            jobs[job_id]["stage"] = "Completed"
-            jobs[job_id]["video_url"] = f"/video/{job_id}"
-            jobs[job_id]["clip_count"] = len(files)
+        update_job(
+            job_id,
+            status="completed",
+            stage="Completed",
+            video_url=f"/video/{job_id}",
+            clip_count=len(files)
+        )
 
     except Exception as e:
-        with lock:
-            jobs[job_id]["status"] = "failed"
-            jobs[job_id]["stage"] = "Failed"
-            jobs[job_id]["error"] = str(e)
+        update_job(
+            job_id, status="failed",
+            stage="Failed", error=str(e)
+        )
 
     finally:
         shutil.rmtree(work, ignore_errors=True)
+
+
+def launch_job(job_id, urls, audio_url):
+    thread = threading.Thread(
+        target=process_job,
+        args=(job_id, urls, audio_url),
+        daemon=True
+    )
+    thread.start()
+
+
+class AssembleRequest(BaseModel):
+    urls: list[str] = Field(min_length=1, max_length=40)
+    audio_url: str
+
+
+@app.on_event("startup")
+def startup():
+    init_db()
+
+    with db() as con:
+        interrupted = con.execute(
+            "SELECT job_id, urls, audio_url FROM jobs "
+            "WHERE status IN ('queued','processing')"
+        ).fetchall()
+
+        con.execute(
+            "UPDATE jobs SET status='queued', stage='Queued after restart' "
+            "WHERE status IN ('queued','processing')"
+        )
+
+    for row in interrupted:
+        launch_job(
+            row["job_id"],
+            json.loads(row["urls"]),
+            row["audio_url"]
+        )
 
 
 @app.get("/")
@@ -193,21 +279,18 @@ def assemble(
 
     job_id = uuid.uuid4().hex
 
-    with lock:
-        jobs[job_id] = {
-            "job_id": job_id,
-            "status": "queued",
-            "stage": "Queued",
-            "video_url": None,
-            "clip_count": 0
-        }
+    with db() as con:
+        con.execute(
+            "INSERT INTO jobs "
+            "(job_id,status,stage,video_url,clip_count,error,urls,audio_url) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            (
+                job_id, "queued", "Queued", None, 0, None,
+                json.dumps(body.urls), body.audio_url
+            )
+        )
 
-    thread = threading.Thread(
-        target=process_job,
-        args=(job_id, body.urls, body.audio_url),
-        daemon=True
-    )
-    thread.start()
+    launch_job(job_id, body.urls, body.audio_url)
 
     return {
         "job_id": job_id,
@@ -218,13 +301,14 @@ def assemble(
 
 @app.get("/status/{job_id}")
 def status(job_id: str):
-    with lock:
-        job = jobs.get(job_id)
+    job = get_job(job_id)
 
-        if not job:
-            raise HTTPException(status_code=404, detail="Job not found")
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
 
-        return dict(job)
+    job.pop("urls", None)
+    job.pop("audio_url", None)
+    return job
 
 
 @app.get("/video/{job_id}")
@@ -236,4 +320,4 @@ def get_video(job_id: str):
 
     return FileResponse(
         path, media_type="video/mp4", filename=f"{job_id}.mp4"
-            )
+    )
