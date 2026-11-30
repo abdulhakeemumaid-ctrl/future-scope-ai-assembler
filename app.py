@@ -1,4 +1,4 @@
-import os, uuid, subprocess, tempfile, shutil
+import os, uuid, subprocess, tempfile, shutil, threading
 from pathlib import Path
 from urllib.parse import urlparse
 import requests
@@ -14,55 +14,77 @@ OUT.mkdir(parents=True, exist_ok=True)
 TOKEN = os.getenv("ASSEMBLER_TOKEN", "")
 MAX_BYTES = int(os.getenv("MAX_DOWNLOAD_BYTES", str(300 * 1024 * 1024)))
 
+jobs = {}
+lock = threading.Lock()
+
+
 class AssembleRequest(BaseModel):
     urls: list[str] = Field(min_length=1, max_length=40)
     audio_url: str
+
+
 def authorize(token):
     if TOKEN and token != TOKEN:
         raise HTTPException(status_code=401, detail="Invalid assembler token")
 
+
 def download_clip(url, target):
     parsed = urlparse(url)
+
     if parsed.scheme != "https" or not parsed.hostname:
         raise HTTPException(status_code=400, detail="Only HTTPS clip URLs are allowed")
 
     total = 0
+
     try:
         with requests.get(
-            url, stream=True, timeout=(15, 120),
+            url,
+            stream=True,
+            timeout=(15, 120),
             headers={"User-Agent": "FutureScopeAI-Assembler/1.0"}
         ) as r:
             r.raise_for_status()
+
             with open(target, "wb") as f:
                 for chunk in r.iter_content(1024 * 1024):
                     if not chunk:
                         continue
+
                     total += len(chunk)
+
                     if total > MAX_BYTES:
-                        raise HTTPException(status_code=413, detail="Clip exceeds download limit")
+                        raise HTTPException(
+                            status_code=413,
+                            detail="Clip exceeds download limit"
+                        )
+
                     f.write(chunk)
+
     except HTTPException:
         raise
+
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Clip download failed: {str(e)[:180]}")
+        raise HTTPException(
+            status_code=400,
+            detail=f"Clip download failed: {str(e)[:180]}"
+        )
 
-@app.get("/")
-def health():
-    return {"status": "ok", "service": "Future Scope AI Footage Assembler"}
 
-@app.post("/assemble")
-def assemble(body: AssembleRequest, x_assembler_token: str = Header(default="")):
-    authorize(x_assembler_token)
-
-    job = uuid.uuid4().hex
-    work = Path(tempfile.mkdtemp(prefix=f"job-{job}-"))
-    output = OUT / f"{job}.mp4"
+def process_job(job_id, urls, audio_url):
+    work = Path(tempfile.mkdtemp(prefix=f"job-{job_id}-"))
+    output = OUT / f"{job_id}.mp4"
 
     try:
+        with lock:
+            jobs[job_id]["status"] = "processing"
+            jobs[job_id]["stage"] = "Downloading and normalizing clips"
+
         files = []
 
-        # Download and normalize footage
-        for i, url in enumerate(body.urls):
+        for i, url in enumerate(urls):
+            with lock:
+                jobs[job_id]["stage"] = f"Processing clip {i + 1}/{len(urls)}"
+
             clip = work / f"clip-{i:03d}.mp4"
             download_clip(url, clip)
 
@@ -75,7 +97,8 @@ def assemble(body: AssembleRequest, x_assembler_token: str = Header(default=""))
                 "pad=1920:1080:(ow-iw)/2:(oh-ih)/2,fps=25",
                 "-c:v", "libx264", "-preset", "veryfast",
                 "-crf", "23", "-pix_fmt", "yuv420p",
-                "-an", "-movflags", "+faststart", str(normalized)
+                "-an", "-movflags", "+faststart",
+                str(normalized)
             ]
 
             result = subprocess.run(
@@ -83,15 +106,17 @@ def assemble(body: AssembleRequest, x_assembler_token: str = Header(default=""))
             )
 
             if result.returncode:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Normalization failed: {result.stderr[-400:]}"
+                raise RuntimeError(
+                    f"Normalization failed: {result.stderr[-400:]}"
                 )
 
             files.append(normalized)
 
-        # Join normalized clips
+        with lock:
+            jobs[job_id]["stage"] = "Joining clips"
+
         listfile = work / "concat.txt"
+
         listfile.write_text(
             "".join("file '" + p.as_posix() + "'\n" for p in files),
             encoding="utf-8"
@@ -109,16 +134,17 @@ def assemble(body: AssembleRequest, x_assembler_token: str = Header(default=""))
         )
 
         if result.returncode:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Concat failed: {result.stderr[-400:]}"
-            )
+            raise RuntimeError(f"Concat failed: {result.stderr[-400:]}")
 
-        # Download narration
+        with lock:
+            jobs[job_id]["stage"] = "Downloading narration"
+
         audio = work / "narration.mp3"
-        download_clip(body.audio_url, audio)
+        download_clip(audio_url, audio)
 
-        # Loop video and merge narration
+        with lock:
+            jobs[job_id]["stage"] = "Merging narration and video"
+
         result = subprocess.run(
             [
                 "ffmpeg", "-y",
@@ -135,20 +161,71 @@ def assemble(body: AssembleRequest, x_assembler_token: str = Header(default=""))
         )
 
         if result.returncode:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Audio merge failed: {result.stderr[-500:]}"
-            )
+            raise RuntimeError(f"Audio merge failed: {result.stderr[-500:]}")
 
-        return {
-            "job_id": job,
-            "video_url": f"/video/{job}",
-            "clip_count": len(files),
-            "audio_added": True
-        }
+        with lock:
+            jobs[job_id]["status"] = "completed"
+            jobs[job_id]["stage"] = "Completed"
+            jobs[job_id]["video_url"] = f"/video/{job_id}"
+            jobs[job_id]["clip_count"] = len(files)
+
+    except Exception as e:
+        with lock:
+            jobs[job_id]["status"] = "failed"
+            jobs[job_id]["stage"] = "Failed"
+            jobs[job_id]["error"] = str(e)
 
     finally:
         shutil.rmtree(work, ignore_errors=True)
+
+
+@app.get("/")
+def health():
+    return {"status": "ok", "service": "Future Scope AI Footage Assembler"}
+
+
+@app.post("/assemble")
+def assemble(
+    body: AssembleRequest,
+    x_assembler_token: str = Header(default="")
+):
+    authorize(x_assembler_token)
+
+    job_id = uuid.uuid4().hex
+
+    with lock:
+        jobs[job_id] = {
+            "job_id": job_id,
+            "status": "queued",
+            "stage": "Queued",
+            "video_url": None,
+            "clip_count": 0
+        }
+
+    thread = threading.Thread(
+        target=process_job,
+        args=(job_id, body.urls, body.audio_url),
+        daemon=True
+    )
+    thread.start()
+
+    return {
+        "job_id": job_id,
+        "status": "queued",
+        "status_url": f"/status/{job_id}"
+    }
+
+
+@app.get("/status/{job_id}")
+def status(job_id: str):
+    with lock:
+        job = jobs.get(job_id)
+
+        if not job:
+            raise HTTPException(status_code=404, detail="Job not found")
+
+        return dict(job)
+
 
 @app.get("/video/{job_id}")
 def get_video(job_id: str):
@@ -159,4 +236,4 @@ def get_video(job_id: str):
 
     return FileResponse(
         path, media_type="video/mp4", filename=f"{job_id}.mp4"
-      )
+            )
