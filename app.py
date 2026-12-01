@@ -1,7 +1,14 @@
-
-import os, uuid, subprocess, tempfile, shutil, threading, sqlite3, json
+import os
+import uuid
+import subprocess
+import tempfile
+import shutil
+import threading
+import sqlite3
+import json
 from pathlib import Path
 from urllib.parse import urlparse
+
 import requests
 from fastapi import FastAPI, HTTPException, Header
 from fastapi.responses import FileResponse
@@ -46,9 +53,7 @@ def init_db():
 
 
 def update_job(job_id, **fields):
-    allowed = {
-        "status", "stage", "video_url", "clip_count", "error"
-    }
+    allowed = {"status", "stage", "video_url", "clip_count", "error"}
     fields = {k: v for k, v in fields.items() if k in allowed}
 
     if not fields:
@@ -78,12 +83,13 @@ def authorize(token):
         raise HTTPException(status_code=401, detail="Invalid assembler token")
 
 
-def download_clip(url, target):
+def download_file(url, target):
     parsed = urlparse(url)
 
     if parsed.scheme != "https" or not parsed.hostname:
         raise HTTPException(
-            status_code=400, detail="Only HTTPS URLs are allowed"
+            status_code=400,
+            detail="Only HTTPS URLs are allowed"
         )
 
     total = 0
@@ -115,7 +121,7 @@ def download_clip(url, target):
     except HTTPException:
         raise
     except Exception as e:
-        raise RuntimeError(f"Download failed: {str(e)[:180]}")
+        raise RuntimeError(f"Download failed: {str(e)[:300]}")
 
 
 def process_job(job_id, urls, audio_url):
@@ -124,7 +130,8 @@ def process_job(job_id, urls, audio_url):
 
     try:
         update_job(
-            job_id, status="processing",
+            job_id,
+            status="processing",
             stage="Downloading and normalizing clips",
             error=None
         )
@@ -133,32 +140,41 @@ def process_job(job_id, urls, audio_url):
 
         for i, url in enumerate(urls):
             update_job(
-                job_id, stage=f"Processing clip {i + 1}/{len(urls)}"
+                job_id,
+                stage=f"Processing clip {i + 1}/{len(urls)}"
             )
 
             clip = work / f"clip-{i:03d}.mp4"
-            download_clip(url, clip)
+            download_file(url, clip)
 
             normalized = work / f"normalized-{i:03d}.mp4"
 
             cmd = [
-                "ffmpeg", "-y", "-i", str(clip),
+                "ffmpeg", "-y", "-fflags", "+genpts",
+                "-i", str(clip),
+                "-map", "0:v:0",
                 "-vf",
                 "scale=1920:1080:force_original_aspect_ratio=decrease,"
-                "pad=1920:1080:(ow-iw)/2:(oh-ih)/2,fps=25",
+                "pad=1920:1080:(ow-iw)/2:(oh-ih)/2,"
+                "setsar=1,fps=30",
                 "-c:v", "libx264", "-preset", "veryfast",
                 "-crf", "23", "-pix_fmt", "yuv420p",
-                "-an", "-movflags", "+faststart",
+                "-an", "-avoid_negative_ts", "make_zero",
+                "-movflags", "+faststart",
                 str(normalized)
             ]
 
             result = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=600
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=300
             )
 
             if result.returncode:
                 raise RuntimeError(
-                    f"Normalization failed: {result.stderr[-400:]}"
+                    f"Normalization failed on clip {i + 1}: "
+                    f"{result.stderr[-2000:]}"
                 )
 
             files.append(normalized)
@@ -166,8 +182,12 @@ def process_job(job_id, urls, audio_url):
         update_job(job_id, stage="Joining clips")
 
         listfile = work / "concat.txt"
+
         listfile.write_text(
-            "".join("file '" + p.as_posix() + "'\n" for p in files),
+            "".join(
+                "file '" + p.as_posix() + "'\n"
+                for p in files
+            ),
             encoding="utf-8"
         )
 
@@ -176,19 +196,25 @@ def process_job(job_id, urls, audio_url):
         result = subprocess.run(
             [
                 "ffmpeg", "-y", "-f", "concat", "-safe", "0",
-                "-i", str(listfile), "-c", "copy",
-                "-movflags", "+faststart", str(silent_video)
+                "-i", str(listfile),
+                "-c", "copy",
+                "-movflags", "+faststart",
+                str(silent_video)
             ],
-            capture_output=True, text=True, timeout=600
+            capture_output=True,
+            text=True,
+            timeout=600
         )
 
         if result.returncode:
-            raise RuntimeError(f"Concat failed: {result.stderr[-400:]}")
+            raise RuntimeError(
+                f"Concat failed: {result.stderr[-2000:]}"
+            )
 
         update_job(job_id, stage="Downloading narration")
 
         audio = work / "narration.mp3"
-        download_clip(audio_url, audio)
+        download_file(audio_url, audio)
 
         update_job(job_id, stage="Merging narration and video")
 
@@ -204,24 +230,31 @@ def process_job(job_id, urls, audio_url):
                 "-shortest", "-movflags", "+faststart",
                 str(output)
             ],
-            capture_output=True, text=True, timeout=1200
+            capture_output=True,
+            text=True,
+            timeout=1200
         )
 
         if result.returncode:
-            raise RuntimeError(f"Audio merge failed: {result.stderr[-500:]}")
+            raise RuntimeError(
+                f"Audio merge failed: {result.stderr[-2000:]}"
+            )
 
         update_job(
             job_id,
             status="completed",
             stage="Completed",
             video_url=f"/video/{job_id}",
-            clip_count=len(files)
+            clip_count=len(files),
+            error=None
         )
 
     except Exception as e:
         update_job(
-            job_id, status="failed",
-            stage="Failed", error=str(e)
+            job_id,
+            status="failed",
+            stage="Failed",
+            error=str(e)[:4000]
         )
 
     finally:
@@ -267,7 +300,10 @@ def startup():
 
 @app.get("/")
 def health():
-    return {"status": "ok", "service": "Future Scope AI Footage Assembler"}
+    return {
+        "status": "ok",
+        "service": "Future Scope AI Footage Assembler"
+    }
 
 
 @app.post("/assemble")
@@ -308,6 +344,7 @@ def status(job_id: str):
 
     job.pop("urls", None)
     job.pop("audio_url", None)
+
     return job
 
 
@@ -319,5 +356,7 @@ def get_video(job_id: str):
         raise HTTPException(status_code=404, detail="Video not found")
 
     return FileResponse(
-        path, media_type="video/mp4", filename=f"{job_id}.mp4"
-    )
+        path,
+        media_type="video/mp4",
+        filename=f"{job_id}.mp4"
+)
