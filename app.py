@@ -29,7 +29,7 @@ DATA.mkdir(parents=True, exist_ok=True)
 OUT = DATA / "assembled"
 OUT.mkdir(parents=True, exist_ok=True)
 
-WORK_ROOT = DATA / "work"
+WORK_ROOT = Path("/tmp/future-scope-ai-work")
 WORK_ROOT.mkdir(parents=True, exist_ok=True)
 
 DB = DATA / "jobs.sqlite3"
