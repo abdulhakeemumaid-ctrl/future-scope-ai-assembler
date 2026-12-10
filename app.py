@@ -43,6 +43,29 @@ MAX_CLIPS = 40
 
 
 # --------------------------------------------------
+# STORAGE CLEANUP
+# --------------------------------------------------
+
+def cleanup_old_videos():
+    videos = []
+
+    for video in OUT.glob("*.mp4"):
+        try:
+            if video.is_file():
+                videos.append((video, video.stat().st_mtime))
+        except OSError:
+            continue
+
+    videos.sort(key=lambda item: item[1], reverse=True)
+
+    for video, modified in videos[2:]:
+        try:
+            video.unlink()
+        except OSError:
+            continue
+
+
+# --------------------------------------------------
 # DATABASE
 # --------------------------------------------------
 
@@ -224,10 +247,6 @@ def process_job(job_id, urls, audio_url):
 
         files = []
 
-        # ------------------------------------------
-        # DOWNLOAD AND NORMALIZE EACH CLIP
-        # ------------------------------------------
-
         for i, url in enumerate(urls):
 
             update_job(
@@ -282,10 +301,6 @@ def process_job(job_id, urls, audio_url):
 
             files.append(normalized)
 
-        # ------------------------------------------
-        # JOIN ALL NORMALIZED CLIPS
-        # ------------------------------------------
-
         update_job(
             job_id,
             stage="Joining clips"
@@ -325,10 +340,6 @@ def process_job(job_id, urls, audio_url):
         if not silent_video.exists() or silent_video.stat().st_size == 0:
             raise RuntimeError("Joined video is empty")
 
-        # ------------------------------------------
-        # DOWNLOAD NARRATION
-        # ------------------------------------------
-
         update_job(
             job_id,
             stage="Downloading narration"
@@ -337,10 +348,6 @@ def process_job(job_id, urls, audio_url):
         audio = work / "narration.mp3"
 
         download_file(audio_url, audio)
-
-        # ------------------------------------------
-        # MERGE VIDEO AND NARRATION
-        # ------------------------------------------
 
         update_job(
             job_id,
@@ -378,10 +385,6 @@ def process_job(job_id, urls, audio_url):
 
         if not output.exists() or output.stat().st_size == 0:
             raise RuntimeError("Final video file is empty")
-
-        # ------------------------------------------
-        # JOB COMPLETED
-        # ------------------------------------------
 
         update_job(
             job_id,
@@ -444,6 +447,8 @@ class AssembleRequest(BaseModel):
 
 @app.on_event("startup")
 def startup():
+
+    cleanup_old_videos()
 
     init_db()
 
