@@ -283,8 +283,7 @@ def process_job(job_id, urls, audio_url):
             filters = []
             for i, path in enumerate(files):
                 inputs.extend(["-i", str(path)])
-                filters.append(f"[{i}:v]settb=AVTB,setpts=PTS-STARTPTS,format=yuv420p[v{i}]")
-
+                filters.append(f"[{i}:v]fps=30,settb=AVTB,setpts=PTS-STARTPTS,format=yuv420p[v{i}]")
             previous = "v0"
             elapsed = durations[0]
             for i in range(1, len(files)):
