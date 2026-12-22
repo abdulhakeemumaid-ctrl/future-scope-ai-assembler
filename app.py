@@ -225,7 +225,7 @@ def run_ffmpeg(command, timeout, description):
 # --------------------------------------------------
 # VIDEO ASSEMBLY
 # --------------------------------------------------
-       def process_job(job_id, urls, audio_url):
+def process_job(job_id, urls, audio_url):
     work = Path(tempfile.mkdtemp(prefix=f"job-{job_id}-", dir=str(WORK_ROOT)))
     output = OUT / f"{job_id}.mp4"
 
