@@ -225,197 +225,124 @@ def run_ffmpeg(command, timeout, description):
 # --------------------------------------------------
 # VIDEO ASSEMBLY
 # --------------------------------------------------
-
-def process_job(job_id, urls, audio_url):
-
-    work = Path(
-        tempfile.mkdtemp(
-            prefix=f"job-{job_id}-",
-            dir=str(WORK_ROOT)
-        )
-    )
-
+       def process_job(job_id, urls, audio_url):
+    work = Path(tempfile.mkdtemp(prefix=f"job-{job_id}-", dir=str(WORK_ROOT)))
     output = OUT / f"{job_id}.mp4"
 
     try:
-        update_job(
-            job_id,
-            status="processing",
-            stage="Downloading stock footage",
-            error=None
-        )
-
+        update_job(job_id, status="processing", stage="Downloading stock footage", error=None)
         files = []
+        durations = []
 
         for i, url in enumerate(urls):
-
-            update_job(
-                job_id,
-                stage=f"Processing clip {i + 1}/{len(urls)}"
-            )
-
+            update_job(job_id, stage=f"Processing clip {i + 1}/{len(urls)}")
             clip = work / f"clip-{i:03d}.mp4"
-
             download_file(url, clip)
 
             normalized = work / f"normalized-{i:03d}.mp4"
-
             command = [
-                "ffmpeg",
-                "-y",
-                "-hide_banner",
-                "-loglevel", "error",
-                "-threads", "2",
-                "-filter_threads", "1",
-                "-fflags", "+genpts",
-                "-i", str(clip),
-                "-map", "0:v:0",
-                "-vf",
-                (
-                    "scale=1280:720:"
-                    "force_original_aspect_ratio=decrease,"
-                    "pad=1280:720:(ow-iw)/2:(oh-ih)/2,"
-                    "setsar=1,fps=30"
-                ),
-                "-c:v", "libx264",
-                "-threads", "2",
-                "-preset", "ultrafast",
-                "-crf", "28",
-                "-pix_fmt", "yuv420p",
-                "-an",
-                "-avoid_negative_ts", "make_zero",
-                "-movflags", "+faststart",
-                str(normalized)
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-threads", "2", "-filter_threads", "1", "-fflags", "+genpts",
+                "-i", str(clip), "-map", "0:v:0", "-an", "-vf",
+                "scale=1280:720:force_original_aspect_ratio=decrease,"
+                "pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p",
+                "-c:v", "libx264", "-threads", "2", "-preset", "ultrafast",
+                "-crf", "28", "-pix_fmt", "yuv420p", "-avoid_negative_ts", "make_zero",
+                "-movflags", "+faststart", str(normalized)
             ]
-
-            run_ffmpeg(
-                command,
-                timeout=300,
-                description=f"Normalization failed on clip {i + 1}"
-            )
+            run_ffmpeg(command, timeout=300, description=f"Normalization failed on clip {i + 1}")
 
             if not normalized.exists() or normalized.stat().st_size == 0:
-                raise RuntimeError(
-                    f"Clip {i + 1} produced an empty normalized video"
-                )
+                raise RuntimeError(f"Clip {i + 1} produced an empty normalized video")
+
+            probe = subprocess.run(
+                ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                 "-of", "default=noprint_wrappers=1:nokey=1", str(normalized)],
+                capture_output=True, text=True, timeout=30
+            )
+            if probe.returncode != 0:
+                raise RuntimeError(f"Could not read duration of clip {i + 1}: {probe.stderr[-1000:]}")
+            duration = float(probe.stdout.strip())
+            if duration <= 0.8:
+                raise RuntimeError(f"Clip {i + 1} is too short for a safe transition ({duration:.2f}s)")
 
             files.append(normalized)
+            durations.append(duration)
 
-        update_job(
-            job_id,
-            stage="Joining clips"
-        )
+        if not files:
+            raise RuntimeError("No video clips were downloaded")
 
-        listfile = work / "concat.txt"
-
-        listfile.write_text(
-            "".join(
-                "file '" + path.as_posix() + "'\n"
-                for path in files
-            ),
-            encoding="utf-8"
-        )
-
+        update_job(job_id, stage="Creating cinematic transitions")
         silent_video = work / "silent-video.mp4"
+        transition = 0.6 if len(files) > 1 else 0.0
 
-        command = [
-            "ffmpeg",
-            "-y",
-            "-hide_banner",
-            "-loglevel", "error",
-            "-f", "concat",
-            "-safe", "0",
-            "-i", str(listfile),
-            "-c", "copy",
-            "-movflags", "+faststart",
-            str(silent_video)
-        ]
+        if len(files) == 1:
+            shutil.copy2(files[0], silent_video)
+        else:
+            inputs = []
+            filters = []
+            for i, path in enumerate(files):
+                inputs.extend(["-i", str(path)])
+                filters.append(f"[{i}:v]settb=AVTB,setpts=PTS-STARTPTS,format=yuv420p[v{i}]")
 
-        run_ffmpeg(
-            command,
-            timeout=600,
-            description="Joining clips failed"
-        )
+            previous = "v0"
+            elapsed = durations[0]
+            for i in range(1, len(files)):
+                offset = max(0.0, elapsed - transition)
+                output_label = f"xf{i}"
+                filters.append(
+                    f"[{previous}][v{i}]xfade=transition=fade:duration={transition:.3f}:"
+                    f"offset={offset:.3f}[{output_label}]"
+                )
+                previous = output_label
+                elapsed += durations[i] - transition
+
+            command = [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-filter_complex_threads", "1", *inputs,
+                "-filter_complex", ";".join(filters),
+                "-map", f"[{previous}]", "-an", "-c:v", "libx264",
+                "-threads", "2", "-preset", "ultrafast", "-crf", "28",
+                "-pix_fmt", "yuv420p", "-r", "30", "-movflags", "+faststart",
+                str(silent_video)
+            ]
+            run_ffmpeg(command, timeout=1800, description="Creating clip transitions failed")
 
         if not silent_video.exists() or silent_video.stat().st_size == 0:
-            raise RuntimeError("Joined video is empty")
+            raise RuntimeError("Transition video is empty")
 
-        update_job(
-            job_id,
-            stage="Downloading narration"
-        )
-
+        update_job(job_id, stage="Downloading narration")
         audio = work / "narration.mp3"
-
         download_file(audio_url, audio)
 
-        update_job(
-            job_id,
-            stage="Merging narration and video"
-        )
+        update_job(job_id, stage="Mixing narration and background music")
+        music = Path("/data/assets/background.mp3")
+        if not music.exists():
+            raise RuntimeError("Background music file is missing: /data/assets/background.mp3")
 
         command = [
-            "ffmpeg",
-            "-y",
-            "-hide_banner",
-            "-loglevel", "error",
-            "-threads", "2",
-            "-stream_loop", "-1",
-            "-i", str(silent_video),
-            "-i", str(audio),
-            "-stream_loop", "-1",
-            "-i", "/data/assets/background.mp3",
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-threads", "2", "-i", str(silent_video), "-i", str(audio),
+            "-stream_loop", "-1", "-i", str(music),
             "-filter_complex",
-            "[1:a]volume=1.0[narr];[2:a]volume=0.12[music];[narr][music]amix=inputs=2:duration=first:dropout_transition=2[aout]",
-            "-map", "0:v:0",
-            "-map", "[aout]",
-            "-c:v", "libx264",
-            "-threads", "2",
-            "-preset", "ultrafast",
-            "-crf", "28",
-            "-pix_fmt", "yuv420p",
-            "-c:a", "aac",
-            "-b:a", "192k",
-            "-shortest",
-            "-movflags", "+faststart",
+            "[1:a]volume=1.0[narr];[2:a]volume=0.12[music];"
+            "[narr][music]amix=inputs=2:duration=first:dropout_transition=2[aout]",
+            "-map", "0:v:0", "-map", "[aout]", "-c:v", "copy",
+            "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart",
             str(output)
         ]
-
-        run_ffmpeg(
-            command,
-            timeout=1200,
-            description="Audio and video merging failed"
-        )
+        run_ffmpeg(command, timeout=1200, description="Audio and video merging failed")
 
         if not output.exists() or output.stat().st_size == 0:
             raise RuntimeError("Final video file is empty")
 
-        update_job(
-            job_id,
-            status="completed",
-            stage="Completed",
-            video_url=f"/video/{job_id}",
-            clip_count=len(files),
-            error=None
-        )
+        update_job(job_id, status="completed", stage="Completed",
+                   video_url=f"/video/{job_id}", clip_count=len(files), error=None)
 
     except Exception as error:
-
-        update_job(
-            job_id,
-            status="failed",
-            stage="Failed",
-            error=str(error)[:4000]
-        )
-
+        update_job(job_id, status="failed", stage="Failed", error=str(error)[:4000])
     finally:
-
-        shutil.rmtree(
-            work,
-            ignore_errors=True
-        )
-
-
+        shutil.rmtree(work, ignore_errors=True) 
 # --------------------------------------------------
 # BACKGROUND JOB
 # --------------------------------------------------
