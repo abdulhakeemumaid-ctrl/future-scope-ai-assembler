@@ -149,73 +149,82 @@ def download_file(url, target):
     if parsed.scheme != "https" or not parsed.hostname:
         raise RuntimeError("Only valid HTTPS download URLs are allowed")
 
-    total = 0
+    delays = [10, 20, 40, 60, 60]
+    last_error = None
 
-    try:
-        with requests.get(
-            url,
-            stream=True,
-            timeout=(20, 120),
-            headers={
-                "User-Agent": "FutureScopeAI-Assembler/1.0"
-            }
-        ) as response:
+    for attempt in range(5):
+        total = 0
 
-            response.raise_for_status()
+        try:
+            with requests.get(
+                url,
+                stream=True,
+                timeout=(20, 120),
+                headers={
+                    "User-Agent": "Mozilla/5.0 FutureScopeAI/1.0"
+                }
+            ) as response:
 
-            with open(target, "wb") as file:
-                for chunk in response.iter_content(
-                    chunk_size=1024 * 1024
-                ):
-                    if not chunk:
+                if response.status_code == 429 or response.status_code >= 500:
+                    last_error = (
+                        f"HTTP {response.status_code}: "
+                        f"{response.reason}"
+                    )
+
+                    if attempt < 4:
+                        retry_after = response.headers.get("Retry-After")
+                        try:
+                            wait = min(int(retry_after), 120) if retry_after else delays[attempt]
+                        except ValueError:
+                            wait = delays[attempt]
+
+                        import time
+                        time.sleep(wait)
                         continue
 
-                    total += len(chunk)
+                    break
 
-                    if total > MAX_BYTES:
-                        raise RuntimeError(
-                            "Download exceeds configured size limit"
-                        )
+                response.raise_for_status()
 
-                    file.write(chunk)
+                with open(target, "wb") as file:
+                    for chunk in response.iter_content(
+                        chunk_size=1024 * 1024
+                    ):
+                        if not chunk:
+                            continue
 
-        if total == 0:
-            raise RuntimeError("Downloaded file is empty")
+                        total += len(chunk)
 
-    except Exception as error:
-        raise RuntimeError(
-            f"Download failed: {str(error)[:500]}"
-        )
+                        if total > MAX_BYTES:
+                            raise RuntimeError(
+                                "Download exceeds configured size limit"
+                            )
 
+                        file.write(chunk)
 
-# --------------------------------------------------
-# FFMPEG HELPER
-# --------------------------------------------------
+            if total == 0:
+                raise RuntimeError("Downloaded file is empty")
 
-def run_ffmpeg(command, timeout, description):
-    try:
-        result = subprocess.run(
-            command,
-            capture_output=True,
-            text=True,
-            timeout=timeout
-        )
+            return
 
-    except subprocess.TimeoutExpired:
-        raise RuntimeError(
-            f"{description}: FFmpeg timed out after {timeout} seconds"
-        )
+        except requests.exceptions.RequestException as error:
+            last_error = str(error)
 
-    except Exception as error:
-        raise RuntimeError(
-            f"{description}: {str(error)[:1000]}"
-        )
+            if attempt < 4:
+                import time
+                time.sleep(delays[attempt])
+                continue
 
-    if result.returncode != 0:
-        error_text = (result.stderr or "")[-3000:]
+            break
 
-        raise RuntimeError(
-            f"{description}: {error_text}"
+        except Exception as error:
+            raise RuntimeError(
+                f"Download failed: {str(error)[:500]}"
+            )
+
+    raise RuntimeError(
+        f"Download failed after 5 attempts: {str(last_error)[:500]}"
+    
         )
 
     return result
