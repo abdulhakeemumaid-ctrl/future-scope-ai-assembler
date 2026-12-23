@@ -7,7 +7,6 @@ import threading
 import subprocess
 import shutil
 import tempfile
-
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -15,7 +14,6 @@ import requests
 from fastapi import FastAPI, HTTPException, Header
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
-
 
 # --------------------------------------------------
 # CONFIGURATION
@@ -33,8 +31,8 @@ WORK_ROOT = Path("/tmp/future-scope-ai-work")
 WORK_ROOT.mkdir(parents=True, exist_ok=True)
 
 DB = DATA / "jobs.sqlite3"
-
 TOKEN = os.getenv("ASSEMBLER_TOKEN", "")
+
 MAX_BYTES = int(
     os.getenv("MAX_DOWNLOAD_BYTES", str(300 * 1024 * 1024))
 )
@@ -148,7 +146,9 @@ def download_file(url, target):
     parsed = urlparse(url)
 
     if parsed.scheme != "https" or not parsed.hostname:
-        raise RuntimeError("Only valid HTTPS download URLs are allowed")
+        raise RuntimeError(
+            "Only valid HTTPS download URLs are allowed"
+        )
 
     total = 0
 
@@ -225,46 +225,128 @@ def run_ffmpeg(command, timeout, description):
 # --------------------------------------------------
 # VIDEO ASSEMBLY
 # --------------------------------------------------
+
 def process_job(job_id, urls, audio_url):
-    work = Path(tempfile.mkdtemp(prefix=f"job-{job_id}-", dir=str(WORK_ROOT)))
+
+    work = Path(
+        tempfile.mkdtemp(
+            prefix=f"job-{job_id}-",
+            dir=str(WORK_ROOT)
+        )
+    )
+
     output = OUT / f"{job_id}.mp4"
 
     try:
-        update_job(job_id, status="processing", stage="Downloading stock footage", error=None)
+        update_job(
+            job_id,
+            status="processing",
+            stage="Downloading stock footage",
+            error=None
+        )
+
         files = []
         durations = []
 
+        # --------------------------------------------
+        # DOWNLOAD AND NORMALIZE CLIPS
+        # --------------------------------------------
+
         for i, url in enumerate(urls):
-            update_job(job_id, stage=f"Processing clip {i + 1}/{len(urls)}")
+
+            update_job(
+                job_id,
+                stage=f"Processing clip {i + 1}/{len(urls)}"
+            )
+
             clip = work / f"clip-{i:03d}.mp4"
             download_file(url, clip)
 
             normalized = work / f"normalized-{i:03d}.mp4"
+
             command = [
-                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                "-threads", "2", "-filter_threads", "1", "-fflags", "+genpts",
-                "-i", str(clip), "-map", "0:v:0", "-an", "-vf",
-                "scale=1280:720:force_original_aspect_ratio=decrease,"
-                "pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p",
-                "-c:v", "libx264", "-threads", "2", "-preset", "ultrafast",
-                "-crf", "28", "-pix_fmt", "yuv420p", "-avoid_negative_ts", "make_zero",
-                "-movflags", "+faststart", str(normalized)
+                "ffmpeg",
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-threads",
+                "2",
+                "-filter_threads",
+                "1",
+                "-fflags",
+                "+genpts",
+                "-i",
+                str(clip),
+                "-map",
+                "0:v:0",
+                "-an",
+                "-vf",
+                (
+                    "scale=1280:720:"
+                    "force_original_aspect_ratio=decrease,"
+                    "pad=1280:720:(ow-iw)/2:(oh-ih)/2,"
+                    "setsar=1,"
+                    "fps=30,"
+                    "format=yuv420p"
+                ),
+                "-c:v",
+                "libx264",
+                "-threads",
+                "2",
+                "-preset",
+                "ultrafast",
+                "-crf",
+                "28",
+                "-pix_fmt",
+                "yuv420p",
+                "-avoid_negative_ts",
+                "make_zero",
+                "-movflags",
+                "+faststart",
+                str(normalized)
             ]
-            run_ffmpeg(command, timeout=300, description=f"Normalization failed on clip {i + 1}")
+
+            run_ffmpeg(
+                command,
+                timeout=300,
+                description=f"Normalization failed on clip {i + 1}"
+            )
 
             if not normalized.exists() or normalized.stat().st_size == 0:
-                raise RuntimeError(f"Clip {i + 1} produced an empty normalized video")
+                raise RuntimeError(
+                    f"Clip {i + 1} produced an empty normalized video"
+                )
 
             probe = subprocess.run(
-                ["ffprobe", "-v", "error", "-show_entries", "format=duration",
-                 "-of", "default=noprint_wrappers=1:nokey=1", str(normalized)],
-                capture_output=True, text=True, timeout=30
+                [
+                    "ffprobe",
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "format=duration",
+                    "-of",
+                    "default=noprint_wrappers=1:nokey=1",
+                    str(normalized)
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30
             )
+
             if probe.returncode != 0:
-                raise RuntimeError(f"Could not read duration of clip {i + 1}: {probe.stderr[-1000:]}")
+                raise RuntimeError(
+                    f"Could not read duration of clip {i + 1}: "
+                    f"{probe.stderr[-1000:]}"
+                )
+
             duration = float(probe.stdout.strip())
+
             if duration <= 0.8:
-                raise RuntimeError(f"Clip {i + 1} is too short for a safe transition ({duration:.2f}s)")
+                raise RuntimeError(
+                    f"Clip {i + 1} is too short for a safe transition "
+                    f"({duration:.2f}s)"
+                )
 
             files.append(normalized)
             durations.append(duration)
@@ -272,259 +354,53 @@ def process_job(job_id, urls, audio_url):
         if not files:
             raise RuntimeError("No video clips were downloaded")
 
-        update_job(job_id, stage="Creating cinematic transitions")
+        # --------------------------------------------
+        # CREATE CINEMATIC TRANSITIONS
+        # --------------------------------------------
+
+        update_job(
+            job_id,
+            stage="Creating cinematic transitions"
+        )
+
         silent_video = work / "silent-video.mp4"
+
         transition = 0.6 if len(files) > 1 else 0.0
 
         if len(files) == 1:
+
             shutil.copy2(files[0], silent_video)
+
         else:
+
             inputs = []
             filters = []
+
             for i, path in enumerate(files):
-                inputs.extend(["-i", str(path)])
-                filters.append(f"[{i}:v]fps=30,settb=AVTB,setpts=PTS-STARTPTS,format=yuv420p[v{i}]")
+
+                inputs.extend([
+                    "-i",
+                    str(path)
+                ])
+
+                # FIX: CONSISTENT FRAME RATE AND TIMEBASE
+                filters.append(
+                    f"[{i}:v]"
+                    f"fps=30,"
+                    f"settb=expr=1/30,"
+                    f"setpts=N,"
+                    f"format=yuv420p"
+                    f"[v{i}]"
+                )
+
             previous = "v0"
             elapsed = durations[0]
+
             for i in range(1, len(files)):
-                offset = max(0.0, elapsed - transition)
-                output_label = f"xf{i}"
-                filters.append(
-                    f"[{previous}][v{i}]xfade=transition=fade:duration={transition:.3f}:"
-                    f"offset={offset:.3f}[{output_label}]"
+
+                offset = max(
+                    0.0,
+                    elapsed - transition
                 )
-                previous = output_label
-                elapsed += durations[i] - transition
 
-            command = [
-                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                "-filter_complex_threads", "1", *inputs,
-                "-filter_complex", ";".join(filters),
-                "-map", f"[{previous}]", "-an", "-c:v", "libx264",
-                "-threads", "2", "-preset", "ultrafast", "-crf", "28",
-                "-pix_fmt", "yuv420p", "-r", "30", "-movflags", "+faststart",
-                str(silent_video)
-            ]
-            run_ffmpeg(command, timeout=1800, description="Creating clip transitions failed")
-
-        if not silent_video.exists() or silent_video.stat().st_size == 0:
-            raise RuntimeError("Transition video is empty")
-
-        update_job(job_id, stage="Downloading narration")
-        audio = work / "narration.mp3"
-        download_file(audio_url, audio)
-
-        update_job(job_id, stage="Mixing narration and background music")
-        music = Path("/data/assets/background.mp3")
-        if not music.exists():
-            raise RuntimeError("Background music file is missing: /data/assets/background.mp3")
-
-        command = [
-            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-            "-threads", "2", "-i", str(silent_video), "-i", str(audio),
-            "-stream_loop", "-1", "-i", str(music),
-            "-filter_complex",
-            "[1:a]volume=1.0[narr];[2:a]volume=0.12[music];"
-            "[narr][music]amix=inputs=2:duration=first:dropout_transition=2[aout]",
-            "-map", "0:v:0", "-map", "[aout]", "-c:v", "copy",
-            "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart",
-            str(output)
-        ]
-        run_ffmpeg(command, timeout=1200, description="Audio and video merging failed")
-
-        if not output.exists() or output.stat().st_size == 0:
-            raise RuntimeError("Final video file is empty")
-
-        update_job(job_id, status="completed", stage="Completed",
-                   video_url=f"/video/{job_id}", clip_count=len(files), error=None)
-
-    except Exception as error:
-        update_job(job_id, status="failed", stage="Failed", error=str(error)[:4000])
-    finally:
-        shutil.rmtree(work, ignore_errors=True) 
-# --------------------------------------------------
-# BACKGROUND JOB
-# --------------------------------------------------
-
-def launch_job(job_id, urls, audio_url):
-
-    thread = threading.Thread(
-        target=process_job,
-        args=(job_id, urls, audio_url),
-        daemon=True
-    )
-
-    thread.start()
-
-
-# --------------------------------------------------
-# REQUEST MODEL
-# --------------------------------------------------
-
-class AssembleRequest(BaseModel):
-
-    urls: list[str] = Field(
-        min_length=1,
-        max_length=MAX_CLIPS
-    )
-
-    audio_url: str
-
-
-# --------------------------------------------------
-# STARTUP
-# --------------------------------------------------
-
-@app.on_event("startup")
-def startup():
-
-    cleanup_old_videos()
-
-    init_db()
-
-    with db() as con:
-
-        interrupted = con.execute(
-            """
-            SELECT job_id, urls, audio_url
-            FROM jobs
-            WHERE status IN ('queued', 'processing')
-            """
-        ).fetchall()
-
-        con.execute(
-            """
-            UPDATE jobs
-            SET status='queued',
-                stage='Queued after restart'
-            WHERE status IN ('queued', 'processing')
-            """
-        )
-
-    for row in interrupted:
-
-        launch_job(
-            row["job_id"],
-            json.loads(row["urls"]),
-            row["audio_url"]
-        )
-
-
-# --------------------------------------------------
-# HEALTH CHECK
-# --------------------------------------------------
-
-@app.get("/")
-def health():
-
-    return {
-        "status": "ok",
-        "service": "Future Scope AI Footage Assembler"
-    }
-
-
-# --------------------------------------------------
-# START ASSEMBLY
-# --------------------------------------------------
-
-@app.post("/assemble")
-def assemble(
-    body: AssembleRequest,
-    x_assembler_token: str = Header(default="")
-):
-
-    authorize(x_assembler_token)
-
-    job_id = uuid.uuid4().hex
-
-    with db() as con:
-
-        con.execute(
-            """
-            INSERT INTO jobs
-            (
-                job_id,
-                status,
-                stage,
-                video_url,
-                clip_count,
-                error,
-                urls,
-                audio_url
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                job_id,
-                "queued",
-                "Queued",
-                None,
-                0,
-                None,
-                json.dumps(body.urls),
-                body.audio_url
-            )
-        )
-
-    launch_job(
-        job_id,
-        body.urls,
-        body.audio_url
-    )
-
-    return {
-        "job_id": job_id,
-        "status": "queued",
-        "status_url": f"/status/{job_id}"
-    }
-
-
-# --------------------------------------------------
-# CHECK JOB STATUS
-# --------------------------------------------------
-
-@app.get("/status/{job_id}")
-def status(job_id: str):
-
-    job = get_job(job_id)
-
-    if not job:
-        raise HTTPException(
-            status_code=404,
-            detail="Job not found"
-        )
-
-    job.pop("urls", None)
-    job.pop("audio_url", None)
-
-    return job
-
-
-# --------------------------------------------------
-# GET COMPLETED VIDEO
-# --------------------------------------------------
-
-@app.get("/video/{job_id}")
-def get_video(job_id: str):
-
-    job = get_job(job_id)
-
-    if not job or job["status"] != "completed":
-        raise HTTPException(
-            status_code=404,
-            detail="Completed video not available"
-        )
-
-    path = OUT / f"{job_id}.mp4"
-
-    if not path.exists():
-        raise HTTPException(
-            status_code=404,
-            detail="Video file not found"
-        )
-
-    return FileResponse(
-        path,
-        media_type="video/mp4",
-        filename=f"{job_id}.mp4"
-    )
+                output_label = f"xf{
