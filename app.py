@@ -227,6 +227,31 @@ def download_file(url, target):
     
         )
 
+    # --------------------------------------------------
+# FFMPEG HELPER
+# --------------------------------------------------
+
+def run_ffmpeg(command, timeout=900, description="FFmpeg"):
+
+    result = subprocess.run(
+        command,
+        capture_output=True,
+        text=True,
+        timeout=timeout
+    )
+
+    if result.returncode != 0:
+
+        error_text = (
+            result.stderr
+            or result.stdout
+            or "Unknown FFmpeg error"
+        )
+
+        raise RuntimeError(
+            f"{description}: {error_text[-4000:]}"
+        )
+
     return result
     # --------------------------------------------------
 # VIDEO ASSEMBLY
