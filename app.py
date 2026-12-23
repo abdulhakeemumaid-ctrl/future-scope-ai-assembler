@@ -403,4 +403,4 @@ def process_job(job_id, urls, audio_url):
                     elapsed - transition
                 )
 
-                output_label = f"xf{
+                output_label = f"xf{i}"
