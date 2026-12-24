@@ -331,7 +331,7 @@ def process_job(job_id, urls, audio_url):
 
             prepared_files.append(prepared_path)
 
-         update_job(job_id, stage="Creating clip transitions")
+        update_job(job_id, stage="Creating clip transitions")
 
         transition_duration = 0.6
         merged_file = work / "all_transitions.mp4"
