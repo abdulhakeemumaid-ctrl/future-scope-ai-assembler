@@ -331,21 +331,21 @@ def process_job(job_id, urls, audio_url):
 
             prepared_files.append(prepared_path)
 
-        update_job(job_id, stage="Creating clip transitions")
+         update_job(job_id, stage="Creating clip transitions")
 
         transition_duration = 0.6
+        merged_file = work / "all_transitions.mp4"
 
-        current_file = prepared_files[0]
+        # Read the duration of each prepared clip
+        durations = []
 
-        for index, next_file in enumerate(prepared_files[1:], start=2):
-            merged_file = work / f"transition_{index:03d}.mp4"
-
+        for clip_path in prepared_files:
             probe_command = [
                 "ffprobe",
                 "-v", "error",
                 "-show_entries", "format=duration",
                 "-of", "default=noprint_wrappers=1:nokey=1",
-                str(current_file)
+                str(clip_path)
             ]
 
             probe_result = subprocess.run(
@@ -357,67 +357,79 @@ def process_job(job_id, urls, audio_url):
 
             if probe_result.returncode != 0:
                 raise RuntimeError(
-                    f"Could not read duration of transition input: "
-                    f"{(probe_result.stderr or '')[-1000:]}"
+                    "Could not read prepared clip duration: "
+                    + (probe_result.stderr or "")[-1000:]
                 )
 
-            current_duration = float(
-                (probe_result.stdout or "").strip()
+            durations.append(
+                float(probe_result.stdout.strip())
             )
 
+        # Build one filter graph for all clips
+        filter_parts = []
+
+        for index in range(len(prepared_files)):
+            filter_parts.append(
+                f"[{index}:v]"
+                "settb=AVTB,"
+                "setpts=PTS-STARTPTS,"
+                "fps=30,"
+                "format=yuv420p"
+                f"[v{index}]"
+            )
+
+        timeline_duration = durations[0]
+        previous_label = "v0"
+
+        for index in range(1, len(prepared_files)):
             offset = max(
                 0.1,
-                current_duration - transition_duration
+                timeline_duration - transition_duration
             )
 
-            command = [
-                "ffmpeg",
-                "-y",
-                "-i", str(current_file),
-                "-i", str(next_file),
-                "-filter_complex",
-           (
-                "[0:v]"
-                "settb=AVTB,"
-                "setpts=PTS-STARTPTS,"
-                "fps=30,"
-                "format=yuv420p"
-                "[v0];"
-                "[1:v]"
-                "settb=AVTB,"
-                "setpts=PTS-STARTPTS,"
-                "fps=30,"
-                "format=yuv420p"
-                "[v1];"
-                f"[v0][v1]xfade=transition=fade:"
+            output_label = f"x{index}"
+
+            filter_parts.append(
+                f"[{previous_label}][v{index}]"
+                f"xfade=transition=fade:"
                 f"duration={transition_duration}:"
-                f"offset={offset},"
-                "settb=AVTB,"
-                "setpts=PTS-STARTPTS,"
-                "fps=30,"
-                "format=yuv420p"
-                "[vout]"
-         ),
-                
-                "-map", "[vout]",
-                "-an",
-                "-r", "30",
-                "-vsync", "cfr",
-                "-c:v", "libx264",
-                "-preset", "veryfast",
-                "-crf", "23",
-                "-pix_fmt", "yuv420p",
-                "-movflags", "+faststart",
-                str(merged_file)
-            ]
-
-            run_ffmpeg(
-                command,
-                timeout=240,
-                description=f"Transition {index}"
+                f"offset={offset}"
+                f"[{output_label}]"
             )
 
-            current_file = merged_file
+            previous_label = output_label
+            timeline_duration += (
+                durations[index] - transition_duration
+            )
+
+        filter_graph = ";".join(filter_parts)
+
+        command = ["ffmpeg", "-y"]
+
+        for clip_path in prepared_files:
+            command.extend(["-i", str(clip_path)])
+
+        command.extend([
+            "-filter_complex", filter_graph,
+            "-map", f"[{previous_label}]",
+            "-an",
+            "-r", "30",
+            "-vsync", "cfr",
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-crf", "23",
+            "-pix_fmt", "yuv420p",
+            "-movflags", "+faststart",
+            str(merged_file)
+        ])
+
+        run_ffmpeg(
+            command,
+            timeout=900,
+            description="Creating all clip transitions"
+        )
+
+        current_file = merged_file
 
         update_job(job_id, stage="Adding narration and background music")
 
