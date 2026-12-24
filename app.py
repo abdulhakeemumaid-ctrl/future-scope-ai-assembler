@@ -294,10 +294,15 @@ def process_job(job_id, urls, audio_url):
         audio_path = work / "narration.mp3"
         download_file(audio_url, audio_path)
 
-        update_job(job_id, stage="Preparing video clips")
-
         prepared_files = []
 
+for index, clip_path in enumerate(clip_files, start=1):
+    update_job(
+        job_id,
+        stage=f"Preparing clip {index}/{len(clip_files)}"
+    )
+
+    prepared_path = work / f"prepared_{index:03d}.mp4"
         for index, clip_path in enumerate(clip_files, start=1):
             prepared_path = work / f"prepared_{index:03d}.mp4"
 
