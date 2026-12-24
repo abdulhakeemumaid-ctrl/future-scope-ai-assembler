@@ -398,7 +398,7 @@ def process_job(job_id, urls, audio_url):
                 "format=yuv420p"
                 "[vout]"
          ),
-                ),
+                
                 "-map", "[vout]",
                 "-an",
                 "-r", "30",
