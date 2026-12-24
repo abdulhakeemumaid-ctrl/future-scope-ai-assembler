@@ -1,6 +1,7 @@
 import os
 import uuid
 import json
+import time
 import sqlite3
 import threading
 import subprocess
@@ -28,40 +29,26 @@ DATA.mkdir(parents=True, exist_ok=True)
 OUT = DATA / "assembled"
 OUT.mkdir(parents=True, exist_ok=True)
 
+ASSETS = DATA / "assets"
+ASSETS.mkdir(parents=True, exist_ok=True)
+
 WORK_ROOT = Path("/tmp/future-scope-ai-work")
 WORK_ROOT.mkdir(parents=True, exist_ok=True)
 
 DB = DATA / "jobs.sqlite3"
 
 TOKEN = os.getenv("ASSEMBLER_TOKEN", "")
+
 MAX_BYTES = int(
     os.getenv("MAX_DOWNLOAD_BYTES", str(300 * 1024 * 1024))
 )
 
 MAX_CLIPS = 40
-
-
-# --------------------------------------------------
-# STORAGE CLEANUP
-# --------------------------------------------------
-
-def cleanup_old_videos():
-    videos = []
-
-    for video in OUT.glob("*.mp4"):
-        try:
-            if video.is_file():
-                videos.append((video, video.stat().st_mtime))
-        except OSError:
-            continue
-
-    videos.sort(key=lambda item: item[1], reverse=True)
-
-    for video, modified in videos[2:]:
-        try:
-            video.unlink()
-        except OSError:
-            continue
+VIDEO_WIDTH = 1280
+VIDEO_HEIGHT = 720
+VIDEO_FPS = 30
+TRANSITION_DURATION = 0.6
+MUSIC_VOLUME = 0.12
 
 
 # --------------------------------------------------
@@ -108,7 +95,9 @@ def update_job(job_id, **fields):
     if not fields:
         return
 
-    sql = ", ".join(f"{key}=?" for key in fields)
+    sql = ", ".join(
+        f"{key}=?" for key in fields
+    )
 
     with db() as con:
         con.execute(
@@ -125,6 +114,34 @@ def get_job(job_id):
         ).fetchone()
 
     return dict(row) if row else None
+
+
+# --------------------------------------------------
+# STORAGE CLEANUP
+# --------------------------------------------------
+
+def cleanup_old_videos():
+    videos = []
+
+    for video in OUT.glob("*.mp4"):
+        try:
+            if video.is_file():
+                videos.append(
+                    (video, video.stat().st_mtime)
+                )
+        except OSError:
+            continue
+
+    videos.sort(
+        key=lambda item: item[1],
+        reverse=True
+    )
+
+    for video, _ in videos[2:]:
+        try:
+            video.unlink()
+        except OSError:
+            pass
 
 
 # --------------------------------------------------
@@ -147,10 +164,12 @@ def download_file(url, target):
     parsed = urlparse(url)
 
     if parsed.scheme != "https" or not parsed.hostname:
-        raise RuntimeError("Only valid HTTPS download URLs are allowed")
+        raise RuntimeError(
+            "Only valid HTTPS download URLs are allowed"
+        )
 
     delays = [10, 20, 40, 60, 60]
-    last_error = None
+    last_error = "Unknown download error"
 
     for attempt in range(5):
         total = 0
@@ -165,20 +184,29 @@ def download_file(url, target):
                 }
             ) as response:
 
-                if response.status_code == 429 or response.status_code >= 500:
+                if (
+                    response.status_code == 429
+                    or response.status_code >= 500
+                ):
                     last_error = (
                         f"HTTP {response.status_code}: "
                         f"{response.reason}"
                     )
 
                     if attempt < 4:
-                        retry_after = response.headers.get("Retry-After")
+                        retry_after = response.headers.get(
+                            "Retry-After"
+                        )
+
                         try:
-                            wait = min(int(retry_after), 120) if retry_after else delays[attempt]
-                        except ValueError:
+                            wait = (
+                                min(int(retry_after), 120)
+                                if retry_after
+                                else delays[attempt]
+                            )
+                        except (ValueError, TypeError):
                             wait = delays[attempt]
 
-                        import time
                         time.sleep(wait)
                         continue
 
@@ -203,7 +231,9 @@ def download_file(url, target):
                         file.write(chunk)
 
             if total == 0:
-                raise RuntimeError("Downloaded file is empty")
+                raise RuntimeError(
+                    "Downloaded file is empty"
+                )
 
             return
 
@@ -211,7 +241,6 @@ def download_file(url, target):
             last_error = str(error)
 
             if attempt < 4:
-                import time
                 time.sleep(delays[attempt])
                 continue
 
@@ -220,19 +249,19 @@ def download_file(url, target):
         except Exception as error:
             raise RuntimeError(
                 f"Download failed: {str(error)[:500]}"
-            )
+            ) from error
 
     raise RuntimeError(
-        f"Download failed after 5 attempts: {str(last_error)[:500]}"
-    
-        )
+        "Download failed after 5 attempts: "
+        + str(last_error)[:500]
+    )
 
-    # --------------------------------------------------
+
+# --------------------------------------------------
 # FFMPEG HELPER
 # --------------------------------------------------
 
 def run_ffmpeg(command, timeout=900, description="FFmpeg"):
-
     result = subprocess.run(
         command,
         capture_output=True,
@@ -241,7 +270,6 @@ def run_ffmpeg(command, timeout=900, description="FFmpeg"):
     )
 
     if result.returncode != 0:
-
         error_text = (
             result.stderr
             or result.stdout
@@ -272,49 +300,73 @@ def process_job(job_id, urls, audio_url):
         update_job(
             job_id,
             status="processing",
-            stage="Downloading footage"
+            stage="Downloading footage",
+            error=""
         )
+
+        # ------------------------------------------
+        # DOWNLOAD VIDEO CLIPS
+        # ------------------------------------------
 
         clip_files = []
 
-        for index, url in enumerate(urls[:MAX_CLIPS], start=1):
+        total_clips = min(len(urls), MAX_CLIPS)
+
+        for index, url in enumerate(
+            urls[:MAX_CLIPS],
+            start=1
+        ):
             clip_path = work / f"clip_{index:03d}.mp4"
 
             download_file(url, clip_path)
+
             clip_files.append(clip_path)
 
             update_job(
                 job_id,
-                stage=f"Downloaded clip {index}/{min(len(urls), MAX_CLIPS)}",
+                stage=f"Downloaded clip {index}/{total_clips}",
                 clip_count=index
             )
 
-        update_job(job_id, stage="Downloading narration")
+        if not clip_files:
+            raise RuntimeError("No video clips were downloaded")
+
+        # ------------------------------------------
+        # DOWNLOAD NARRATION
+        # ------------------------------------------
+
+        update_job(
+            job_id,
+            stage="Downloading narration"
+        )
 
         audio_path = work / "narration.mp3"
+
         download_file(audio_url, audio_path)
 
+        # ------------------------------------------
+        # PREPARE VIDEO CLIPS
+        # ------------------------------------------
+
+        update_job(
+            job_id,
+            stage="Preparing video clips"
+        )
+
         prepared_files = []
 
-for index, clip_path in enumerate(clip_files, start=1):
-    update_job(
-        job_id,
-        stage=f"Preparing clip {index}/{len(clip_files)}"
-    )
-
-            update_job(job_id, stage="Preparing video clips")
-
-        prepared_files = []
-
-        for index, clip_path in enumerate(clip_files, start=1):
+        for index, clip_path in enumerate(
+            clip_files,
+            start=1
+        ):
             update_job(
                 job_id,
                 stage=f"Preparing clip {index}/{len(clip_files)}"
             )
 
-            prepared_path = work / f"prepared_{index:03d}.mp4"
-        for index, clip_path in enumerate(clip_files, start=1):
-            prepared_path = work / f"prepared_{index:03d}.mp4"
+            prepared_path = (
+                work / f"prepared_{index:03d}.mp4"
+            )
 
             command = [
                 "ffmpeg",
@@ -323,12 +375,15 @@ for index, clip_path in enumerate(clip_files, start=1):
                 "-an",
                 "-vf",
                 (
-                    "scale=1920:1080:force_original_aspect_ratio=decrease,"
-                    "pad=1920:1080:(ow-iw)/2:(oh-ih)/2,"
+                    f"scale={VIDEO_WIDTH}:{VIDEO_HEIGHT}:"
+                    "force_original_aspect_ratio=decrease,"
+                    f"pad={VIDEO_WIDTH}:{VIDEO_HEIGHT}:"
+                    "(ow-iw)/2:(oh-ih)/2,"
                     "setsar=1,"
-                    "fps=30"
+                    f"fps={VIDEO_FPS},"
+                    "format=yuv420p"
                 ),
-                "-r", "30",
+                "-r", str(VIDEO_FPS),
                 "-vsync", "cfr",
                 "-c:v", "libx264",
                 "-preset", "veryfast",
@@ -344,17 +399,31 @@ for index, clip_path in enumerate(clip_files, start=1):
                 description=f"Preparing clip {index}"
             )
 
+            if (
+                not prepared_path.exists()
+                or prepared_path.stat().st_size == 0
+            ):
+                raise RuntimeError(
+                    f"Prepared clip {index} is empty"
+                )
+
             prepared_files.append(prepared_path)
 
-        update_job(job_id, stage="Creating clip transitions")
+        # ------------------------------------------
+        # READ CLIP DURATIONS
+        # ------------------------------------------
 
-        transition_duration = 0.6
-        merged_file = work / "all_transitions.mp4"
+        update_job(
+            job_id,
+            stage="Reading video durations"
+        )
 
-        # Read the duration of each prepared clip
         durations = []
 
-        for clip_path in prepared_files:
+        for index, clip_path in enumerate(
+            prepared_files,
+            start=1
+        ):
             probe_command = [
                 "ffprobe",
                 "-v", "error",
@@ -372,15 +441,38 @@ for index, clip_path in enumerate(clip_files, start=1):
 
             if probe_result.returncode != 0:
                 raise RuntimeError(
-                    "Could not read prepared clip duration: "
+                    f"Could not read duration of clip {index}: "
                     + (probe_result.stderr or "")[-1000:]
                 )
 
-            durations.append(
-                float(probe_result.stdout.strip())
-            )
+            try:
+                duration = float(
+                    probe_result.stdout.strip()
+                )
+            except ValueError:
+                raise RuntimeError(
+                    f"Invalid duration for clip {index}"
+                )
 
-        # Build one filter graph for all clips
+            if duration <= TRANSITION_DURATION:
+                raise RuntimeError(
+                    f"Clip {index} is too short for "
+                    "the selected transition"
+                )
+
+            durations.append(duration)
+
+        # ------------------------------------------
+        # CREATE CINEMATIC TRANSITIONS
+        # ------------------------------------------
+
+        update_job(
+            job_id,
+            stage="Creating clip transitions"
+        )
+
+        merged_file = work / "all_transitions.mp4"
+
         filter_parts = []
 
         for index in range(len(prepared_files)):
@@ -388,7 +480,7 @@ for index, clip_path in enumerate(clip_files, start=1):
                 f"[{index}:v]"
                 "settb=AVTB,"
                 "setpts=PTS-STARTPTS,"
-                "fps=30,"
+                f"fps={VIDEO_FPS},"
                 "format=yuv420p"
                 f"[v{index}]"
             )
@@ -397,38 +489,45 @@ for index, clip_path in enumerate(clip_files, start=1):
         previous_label = "v0"
 
         for index in range(1, len(prepared_files)):
-            offset = max(
-                0.1,
-                timeline_duration - transition_duration
+            offset = (
+                timeline_duration
+                - TRANSITION_DURATION
             )
 
             output_label = f"x{index}"
 
             filter_parts.append(
                 f"[{previous_label}][v{index}]"
-                f"xfade=transition=fade:"
-                f"duration={transition_duration}:"
-                f"offset={offset}"
+                "xfade=transition=fade:"
+                f"duration={TRANSITION_DURATION}:"
+                f"offset={offset:.6f}"
                 f"[{output_label}]"
             )
 
             previous_label = output_label
+
             timeline_duration += (
-                durations[index] - transition_duration
+                durations[index]
+                - TRANSITION_DURATION
             )
 
         filter_graph = ";".join(filter_parts)
 
-        command = ["ffmpeg", "-y"]
+        transition_command = ["ffmpeg", "-y"]
 
         for clip_path in prepared_files:
-            command.extend(["-i", str(clip_path)])
+            transition_command.extend([
+                "-i",
+                str(clip_path)
+            ])
 
-        command.extend([
-            "-filter_complex", filter_graph,
-            "-map", f"[{previous_label}]",
+        transition_command.extend([
+            "-filter_complex",
+            filter_graph,
+            "-map",
+            f"[{previous_label}]",
             "-an",
-            "-r", "30",
+            "-r", str(VIDEO_FPS),
             "-vsync", "cfr",
             "-c:v", "libx264",
             "-preset", "veryfast",
@@ -439,29 +538,45 @@ for index, clip_path in enumerate(clip_files, start=1):
         ])
 
         run_ffmpeg(
-            command,
-            timeout=900,
-            description="Creating all clip transitions"
+            transition_command,
+            timeout=1800,
+            description="Creating video transitions"
         )
 
-        current_file = merged_file
+        if (
+            not merged_file.exists()
+            or merged_file.stat().st_size == 0
+        ):
+            raise RuntimeError(
+                "Transition video was not created"
+            )
 
-        update_job(job_id, stage="Adding narration and background music")
+        # ------------------------------------------
+        # ADD NARRATION AND BACKGROUND MUSIC
+        # ------------------------------------------
 
-        music_path = DATA / "assets" / "background.mp3"
+        update_job(
+            job_id,
+            stage="Adding narration and background music"
+        )
+
+        music_path = ASSETS / "background.mp3"
 
         if music_path.exists():
+
             audio_filter = (
                 "[1:a]volume=1.0[narration];"
-                "[2:a]volume=0.12[music];"
+                f"[2:a]volume={MUSIC_VOLUME}[music];"
                 "[narration][music]"
-                "amix=inputs=2:duration=first:dropout_transition=2[aout]"
+                "amix=inputs=2:"
+                "duration=first:"
+                "dropout_transition=2[aout]"
             )
 
             audio_command = [
                 "ffmpeg",
                 "-y",
-                "-i", str(current_file),
+                "-i", str(merged_file),
                 "-i", str(audio_path),
                 "-stream_loop", "-1",
                 "-i", str(music_path),
@@ -477,10 +592,11 @@ for index, clip_path in enumerate(clip_files, start=1):
             ]
 
         else:
+
             audio_command = [
                 "ffmpeg",
                 "-y",
-                "-i", str(current_file),
+                "-i", str(merged_file),
                 "-i", str(audio_path),
                 "-map", "0:v",
                 "-map", "1:a",
@@ -495,11 +611,20 @@ for index, clip_path in enumerate(clip_files, start=1):
         run_ffmpeg(
             audio_command,
             timeout=600,
-            description="Adding audio"
+            description="Adding narration and music"
         )
 
-        if not output.exists() or output.stat().st_size == 0:
-            raise RuntimeError("Final video was not created")
+        # ------------------------------------------
+        # VERIFY FINAL VIDEO
+        # ------------------------------------------
+
+        if (
+            not output.exists()
+            or output.stat().st_size == 0
+        ):
+            raise RuntimeError(
+                "Final video was not created"
+            )
 
         cleanup_old_videos()
 
@@ -507,12 +632,19 @@ for index, clip_path in enumerate(clip_files, start=1):
             job_id,
             status="completed",
             stage="Completed",
-            video_url=f"/download/{job_id}",
+            video_url=f"/video/{job_id}",
             clip_count=len(clip_files),
             error=""
         )
 
     except Exception as error:
+
+        try:
+            if output.exists():
+                output.unlink()
+        except OSError:
+            pass
+
         update_job(
             job_id,
             status="failed",
@@ -521,7 +653,10 @@ for index, clip_path in enumerate(clip_files, start=1):
         )
 
     finally:
-        shutil.rmtree(work, ignore_errors=True)
+        shutil.rmtree(
+            work,
+            ignore_errors=True
+        )
         # --------------------------------------------------
 # BACKGROUND JOB
 # --------------------------------------------------
@@ -558,9 +693,9 @@ class AssembleRequest(BaseModel):
 @app.on_event("startup")
 def startup():
 
-    cleanup_old_videos()
-
     init_db()
+
+    cleanup_old_videos()
 
     with db() as con:
 
@@ -685,6 +820,7 @@ def status(job_id: str):
 # --------------------------------------------------
 
 @app.get("/video/{job_id}")
+@app.get("/download/{job_id}")
 def get_video(job_id: str):
 
     job = get_job(job_id)
