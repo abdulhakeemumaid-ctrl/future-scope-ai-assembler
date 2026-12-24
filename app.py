@@ -302,7 +302,17 @@ for index, clip_path in enumerate(clip_files, start=1):
         stage=f"Preparing clip {index}/{len(clip_files)}"
     )
 
-    prepared_path = work / f"prepared_{index:03d}.mp4"
+            update_job(job_id, stage="Preparing video clips")
+
+        prepared_files = []
+
+        for index, clip_path in enumerate(clip_files, start=1):
+            update_job(
+                job_id,
+                stage=f"Preparing clip {index}/{len(clip_files)}"
+            )
+
+            prepared_path = work / f"prepared_{index:03d}.mp4"
         for index, clip_path in enumerate(clip_files, start=1):
             prepared_path = work / f"prepared_{index:03d}.mp4"
 
