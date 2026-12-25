@@ -463,7 +463,9 @@ def process_job(job_id, urls, audio_url):
             durations.append(duration)
 
         # ------------------------------------------
-        # CREATE CINEMATIC TRANSITIONS
+        
+        # ------------------------------------------
+        # CREATE CINEMATIC TRANSITIONS IN SMALL BATCHES
         # ------------------------------------------
 
         update_job(
@@ -471,84 +473,125 @@ def process_job(job_id, urls, audio_url):
             stage="Creating clip transitions"
         )
 
-        merged_file = work / "all_transitions.mp4"
+        def create_xfade_group(input_files, input_durations, output_file):
+            filter_parts = []
 
-        filter_parts = []
+            for index in range(len(input_files)):
+                filter_parts.append(
+                    f"[{index}:v]"
+                    "settb=AVTB,"
+                    "setpts=PTS-STARTPTS,"
+                    f"fps={VIDEO_FPS},"
+                    "setsar=1,"
+                    "format=yuv420p"
+                    f"[v{index}]"
+                )
 
-        for index in range(len(prepared_files)):
-            filter_parts.append(
-                f"[{index}:v]"
-                "settb=AVTB,"
-                "setpts=PTS-STARTPTS,"
-                f"fps={VIDEO_FPS},"
-                "format=yuv420p"
-                f"[v{index}]"
-            )
+            timeline_duration = input_durations[0]
+            previous_label = "v0"
 
-        timeline_duration = durations[0]
-        previous_label = "v0"
+            for index in range(1, len(input_files)):
+                offset = timeline_duration - TRANSITION_DURATION
+                output_label = f"x{index}"
 
-        for index in range(1, len(prepared_files)):
-            offset = (
-                timeline_duration
-                - TRANSITION_DURATION
-            )
+                filter_parts.append(
+                    f"[{previous_label}][v{index}]"
+                    "xfade=transition=fade:"
+                    f"duration={TRANSITION_DURATION}:"
+                    f"offset={offset:.6f}"
+                    f"[{output_label}]"
+                )
 
-            output_label = f"x{index}"
+                previous_label = output_label
+                timeline_duration += (
+                    input_durations[index] - TRANSITION_DURATION
+                )
 
-            filter_parts.append(
-                f"[{previous_label}][v{index}]"
-                "xfade=transition=fade:"
-                f"duration={TRANSITION_DURATION}:"
-                f"offset={offset:.6f}"
-                f"[{output_label}]"
-            )
+            command = ["ffmpeg", "-y"]
 
-            previous_label = output_label
+            for clip_path in input_files:
+                command.extend(["-i", str(clip_path)])
 
-            timeline_duration += (
-                durations[index]
-                - TRANSITION_DURATION
-            )
-
-        filter_graph = ";".join(filter_parts)
-
-        transition_command = ["ffmpeg", "-y"]
-
-        for clip_path in prepared_files:
-            transition_command.extend([
-                "-i",
-                str(clip_path)
+            command.extend([
+                "-filter_complex_threads", "1",
+                "-filter_complex", ";".join(filter_parts),
+                "-map", f"[{previous_label}]",
+                "-an",
+                "-r", str(VIDEO_FPS),
+                "-c:v", "libx264",
+                "-preset", "veryfast",
+                "-crf", "23",
+                "-threads", "2",
+                "-pix_fmt", "yuv420p",
+                "-movflags", "+faststart",
+                str(output_file)
             ])
 
-        transition_command.extend([
-            "-filter_complex",
-            filter_graph,
-            "-map",
-            f"[{previous_label}]",
-            "-an",
-            "-r", str(VIDEO_FPS),
-            "-vsync", "cfr",
-            "-c:v", "libx264",
-            "-preset", "veryfast",
-            "-crf", "23",
-            "-pix_fmt", "yuv420p",
-            "-movflags", "+faststart",
-            str(merged_file)
-        ])
+            run_ffmpeg(
+                command,
+                timeout=1200,
+                description="Creating video transitions"
+            )
 
-        run_ffmpeg(
-            transition_command,
-            timeout=1800,
-            description="Creating video transitions"
+            if not output_file.exists() or output_file.stat().st_size == 0:
+                raise RuntimeError(
+                    f"Transition output is missing: {output_file.name}"
+                )
+
+            return timeline_duration
+
+        # First pass: combine clips in groups of five.
+        BATCH_SIZE = 5
+        batch_files = []
+        batch_durations = []
+
+        for start in range(0, len(prepared_files), BATCH_SIZE):
+            end = min(start + BATCH_SIZE, len(prepared_files))
+
+            group_files = prepared_files[start:end]
+            group_durations = durations[start:end]
+
+            batch_number = len(batch_files) + 1
+
+            update_job(
+                job_id,
+                stage=(
+                    f"Creating transitions batch "
+                    f"{batch_number}/{(len(prepared_files) + BATCH_SIZE - 1) // BATCH_SIZE}"
+                )
+            )
+
+            batch_output = work / f"transition_batch_{batch_number:02d}.mp4"
+
+            batch_duration = create_xfade_group(
+                group_files,
+                group_durations,
+                batch_output
+            )
+
+            batch_files.append(batch_output)
+            batch_durations.append(batch_duration)
+
+        # Second pass: combine the smaller batches.
+        merged_file = work / "all_transitions.mp4"
+
+        update_job(
+            job_id,
+            stage="Combining transition batches"
         )
 
-        if (
-            not merged_file.exists()
-            or merged_file.stat().st_size == 0
-        ):
+        if len(batch_files) == 1:
+            shutil.copy2(batch_files[0], merged_file)
+        else:
+            create_xfade_group(
+                batch_files,
+                batch_durations,
+                merged_file
+            )
+
+        if not merged_file.exists() or merged_file.stat().st_size == 0:
             raise RuntimeError(
-                "Transition video was not created"
+                "Final transition video was not created"
             )
 
         # ------------------------------------------
