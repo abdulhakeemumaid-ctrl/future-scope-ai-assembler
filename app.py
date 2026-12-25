@@ -607,7 +607,7 @@ def process_job(job_id, urls, audio_url):
 
         if music_path.exists():
 
-                    audio_filter = (
+            audio_filter = (
             "[1:a]volume=1.0,asplit=2[narration][sidechain];"
             f"[2:a]volume={MUSIC_VOLUME}[musiclow];"
             "[musiclow][sidechain]"
@@ -616,7 +616,7 @@ def process_job(job_id, urls, audio_url):
             "[narration][ducked]"
             "amix=inputs=2:"
             "duration=first:"
-            "dropout_transition=2[aout]"
+            "dropout_transition=2[aout]" 
         )
 
             audio_command = [
