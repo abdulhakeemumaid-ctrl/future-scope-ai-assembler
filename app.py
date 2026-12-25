@@ -282,6 +282,159 @@ def run_ffmpeg(command, timeout=900, description="FFmpeg"):
 
     return result
     # --------------------------------------------------
+# WORD-SYNCHRONIZED SUBTITLES
+# --------------------------------------------------
+
+def create_word_highlight_subtitles(audio_path, subtitle_path, job_id):
+    from faster_whisper import WhisperModel
+
+    update_job(job_id, stage="Transcribing narration for subtitles")
+
+    model = WhisperModel(
+        "base.en",
+        device="cpu",
+        compute_type="int8",
+        cpu_threads=2
+    )
+
+    segments, info = model.transcribe(
+        str(audio_path),
+        language="en",
+        beam_size=3,
+        word_timestamps=True,
+        vad_filter=True
+    )
+
+    words = []
+
+    for segment in segments:
+        for word in (segment.words or []):
+            token = (word.word or "").strip()
+
+            if token and word.start is not None and word.end is not None:
+                token = token.replace("{", "").replace("}", "")
+                token = token.replace("\\", "")
+
+                words.append({
+                    "text": token,
+                    "start": max(0.0, float(word.start)),
+                    "end": max(float(word.start) + 0.05, float(word.end))
+                })
+
+    if not words:
+        raise RuntimeError("Whisper detected no spoken words")
+
+    def ass_time(seconds):
+        cs = max(0, int(round(seconds * 100)))
+        return (
+            f"{cs // 360000}:"
+            f"{(cs // 6000) % 60:02d}:"
+            f"{(cs // 100) % 60:02d}."
+            f"{cs % 100:02d}"
+        )
+
+    phrases = []
+    current = []
+
+    for word in words:
+        if current and (
+            len(current) >= 7
+            or word["start"] - current[-1]["end"] > 0.75
+        ):
+            phrases.append(current)
+            current = []
+
+        current.append(word)
+
+    if current:
+        phrases.append(current)
+
+    lines = [
+        "[Script Info]",
+        "ScriptType: v4.00+",
+        "PlayResX: 1280",
+        "PlayResY: 720",
+        "WrapStyle: 2",
+        "ScaledBorderAndShadow: yes",
+        "",
+        "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+        "Style: Default,DejaVu Sans,42,&H00FFFFFF,&H0000FFFF,&H00101010,&H80000000,-1,0,0,0,100,100,0,0,1,3,1,2,65,65,55,1",
+        "",
+        "[Events]",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"
+    ]
+
+    for phrase in phrases:
+        for active_index, active_word in enumerate(phrase):
+            display = []
+
+            for index, item in enumerate(phrase):
+                if index == active_index:
+                    display.append(
+                        "{\\c&H0000FFFF&}" +
+                        item["text"] +
+                        "{\\c&H00FFFFFF&}"
+                    )
+                else:
+                    display.append(item["text"])
+
+            lines.append(
+                f"Dialogue: 0,{ass_time(active_word['start'])},"
+                f"{ass_time(max(active_word['start'] + 0.06, active_word['end']))},"
+                f"Default,,0,0,0,,{' '.join(display)}"
+            )
+
+    subtitle_path.write_text(
+        "\n".join(lines) + "\n",
+        encoding="utf-8"
+    )
+
+
+def burn_word_highlight_subtitles(video_path, subtitle_path, work_dir, job_id):
+
+    update_job(
+        job_id,
+        stage="Burning word-highlight subtitles"
+    )
+
+    subtitled_output = work_dir / "video_with_subtitles.mp4"
+
+    escaped_path = (
+        str(subtitle_path)
+        .replace("\\", "\\\\")
+        .replace(":", "\\:")
+        .replace("'", "\\'")
+    )
+
+    command = [
+        "ffmpeg",
+        "-y",
+        "-i", str(video_path),
+        "-vf", f"subtitles='{escaped_path}'",
+        "-map", "0:v",
+        "-map", "0:a?",
+        "-c:v", "libx264",
+        "-preset", "veryfast",
+        "-crf", "21",
+        "-threads", "2",
+        "-pix_fmt", "yuv420p",
+        "-c:a", "copy",
+        "-movflags", "+faststart",
+        str(subtitled_output)
+    ]
+
+    run_ffmpeg(
+        command,
+        timeout=1800,
+        description="Burning word-highlight subtitles"
+    )
+
+    if not subtitled_output.exists() or subtitled_output.stat().st_size == 0:
+        raise RuntimeError("Subtitle video was not created")
+
+    shutil.move(str(subtitled_output), str(video_path))     
+# --------------------------------------------------
 # VIDEO ASSEMBLY
 # --------------------------------------------------
 
@@ -659,7 +812,24 @@ def process_job(job_id, urls, audio_url):
             timeout=600,
             description="Adding narration and music"
         )
+        # ------------------------------------------
+        # GENERATE AND BURN WORD-HIGHLIGHT SUBTITLES
+        # ------------------------------------------
 
+        subtitle_path = work / "word_highlight_subtitles.ass"
+
+        create_word_highlight_subtitles(
+            audio_path,
+            subtitle_path,
+            job_id
+        )
+
+        burn_word_highlight_subtitles(
+            output,
+            subtitle_path,
+            work,
+            job_id
+        )
         # ------------------------------------------
         # VERIFY FINAL VIDEO
         # ------------------------------------------
