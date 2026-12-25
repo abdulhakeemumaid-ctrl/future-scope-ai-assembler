@@ -48,7 +48,7 @@ VIDEO_WIDTH = 1280
 VIDEO_HEIGHT = 720
 VIDEO_FPS = 30
 TRANSITION_DURATION = 0.6
-MUSIC_VOLUME = 0.12
+MUSIC_VOLUME = 0.06
 
 
 # --------------------------------------------------
@@ -608,12 +608,15 @@ def process_job(job_id, urls, audio_url):
         if music_path.exists():
 
             audio_filter = (
-                "[1:a]volume=1.0[narration];"
-                f"[2:a]volume={MUSIC_VOLUME}[music];"
-                "[narration][music]"
-                "amix=inputs=2:"
-                "duration=first:"
-                "dropout_transition=2[aout]"
+        "[1:a]volume=1.0[narration];"
+        f"[2:a]volume={MUSIC_VOLUME}[musiclow];"
+        "[musiclow][narration]"
+        "sidechaincompress=threshold=0.02:"
+        "ratio=8:attack=20:release=600[ducked];"
+        "[narration][ducked]"
+        "amix=inputs=2:"
+        "duration=first:"
+        "dropout_transition=2[aout]"
             )
 
             audio_command = [
